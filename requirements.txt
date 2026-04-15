@@ -1,0 +1,8 @@
+paho-mqtt>=2.1.0
+pyzmq>=26.0.0
+numpy>=1.26.0
+PyQt5>=5.15.0
+pyqtgraph>=0.13.0
+
+# Fast JSON / Serialization (Recommended)
+orjson>=3.10.0
