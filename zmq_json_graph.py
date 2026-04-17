@@ -4,7 +4,7 @@ import json
 import numpy as np
 from PyQt5.QtWidgets import (QApplication, QScrollArea, QWidget, QVBoxLayout,
                              QHBoxLayout, QLabel, QPushButton)
-from PyQt5.QtCore import QTimer, QMutex
+from PyQt5.QtCore import QTimer, QMutex, Qt
 import pyqtgraph as pg
 import zmq
 
@@ -18,13 +18,14 @@ pg.setConfigOptions(antialias=True)
 pg.setConfigOption('background', 'w')
 pg.setConfigOption('foreground', 'k')
 
+
 class ZMQJsonScope:
     def __init__(self):
         self.app = QApplication(sys.argv)
-        
+
         self.scroll = QScrollArea()
         self.scroll.resize(1800, 1200)
-        self.scroll.setWindowTitle("ZeroMQ JSON PyQtGraph Scope")
+        self.scroll.setWindowTitle("ZeroMQ JSON PyQtGraph Scope - Real-time")
 
         self.central = QWidget()
         self.layout = QVBoxLayout(self.central)
@@ -105,9 +106,9 @@ class ZMQJsonScope:
         control_layout.addWidget(auto_all_btn)
 
         self.paused = False
-        pause_btn = QPushButton("Pause")
-        pause_btn.clicked.connect(self.toggle_pause)
-        control_layout.addWidget(pause_btn)
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.clicked.connect(self.toggle_pause)
+        control_layout.addWidget(self.pause_btn)
 
         self.status_label = QLabel("Status: Connecting to ZeroMQ (JSON)...")
         control_layout.addWidget(self.status_label)
@@ -118,56 +119,68 @@ class ZMQJsonScope:
         self.latest = None
         self.mutex = QMutex()
         self.frame_count = 0
+        self.last_update_time = time.time()
 
         # ZeroMQ SUB
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.SUB)
         self.socket.connect(f"tcp://127.0.0.1:{ZMQ_PORT}")
         self.socket.setsockopt_string(zmq.SUBSCRIBE, "")
+        self.socket.setsockopt(zmq.RCVHWM, 5)        # Prevent queue buildup
+        self.socket.setsockopt(zmq.CONFLATE, 1)      # Keep only latest message (recommended for scopes)
 
         print(f"Subscribed to ZeroMQ JSON on tcp://127.0.0.1:{ZMQ_PORT}")
 
+        # Fast polling timer (checks every 10ms)
         self.timer = QTimer()
         self.timer.timeout.connect(self.receive_and_update)
-        self.timer.start(1000)   # 1 Hz - update every 1 second
+        self.timer.start(10)   # Very responsive
 
         self.scroll.show()
         sys.exit(self.app.exec_())
 
     def get_y_label(self, ch):
-        if ch < 10: return "Amplitude (mil)"
-        elif ch == 10: return "Frequency (Hz)"
-        else: return "Trigger (V)"
+        if ch < 10:
+            return "Amplitude (mil)"
+        elif ch == 10:
+            return "Frequency (Hz)"
+        else:
+            return "Trigger (V)"
 
     def receive_and_update(self):
         if self.paused:
             return
 
         try:
-            data_json = self.socket.recv_json(flags=zmq.NOBLOCK)
+            # Non-blocking receive - process immediately when data arrives
+            while True:  # Drain all available messages (keep only latest)
+                data_json = self.socket.recv_json(flags=zmq.NOBLOCK)
 
-            analog_list = data_json["analog"]           # list of lists
-            tacho_freq = np.array(data_json["tacho_freq"], dtype=np.float32)
-            tacho_trig = np.array(data_json["tacho_trigger"], dtype=np.float32)
+                analog_list = data_json["analog"]
+                tacho_freq = np.array(data_json["tacho_freq"], dtype=np.float32)
+                tacho_trig = np.array(data_json["tacho_trigger"], dtype=np.float32)
 
-            analog = np.array(analog_list, dtype=np.float32)   # shape (4096, 10)
+                analog = np.array(analog_list, dtype=np.float32)   # shape (4096, 10)
 
-            self.mutex.lock()
-            self.latest = (analog, tacho_freq, tacho_trig)
-            self.mutex.unlock()
+                self.mutex.lock()
+                self.latest = (analog, tacho_freq, tacho_trig)
+                self.mutex.unlock()
 
-            self.update_plot()
+                # Update plot immediately
+                self.update_plot()
 
         except zmq.Again:
-            pass  # No message
+            # No data available - small sleep to prevent high CPU
+            time.sleep(0.001)
         except Exception as e:
-            if self.frame_count % 50 == 0:
+            if self.frame_count % 100 == 0:
                 print(f"JSON receive error: {e}")
 
     def update_plot(self):
         self.mutex.lock()
         data = self.latest
         self.mutex.unlock()
+
         if data is None:
             return
 
@@ -175,35 +188,38 @@ class ZMQJsonScope:
         self.frame_count += 1
 
         try:
+            # Update all curves
             for ch in range(10):
                 self.curves[ch].setData(TIME_AXIS_MS, analog[:, ch])
 
             self.curves[10].setData(TIME_AXIS_MS, tacho_freq)
             self.curves[11].setData(TIME_AXIS_MS, tacho_trig)
 
-            if self.frame_count % 30 == 0:
+            # Update status less frequently to avoid GUI lag
+            if self.frame_count % 20 == 0:
                 freq_val = np.mean(tacho_freq)
                 trig_min = np.min(tacho_trig)
                 trig_max = np.max(tacho_trig)
+                fps = 1.0 / (time.time() - self.last_update_time + 1e-9)
+                self.last_update_time = time.time()
+
                 self.status_label.setText(
                     f"Status: JSON via ZeroMQ | Freq: {freq_val:.1f} Hz | "
-                    f"Trigger: [{trig_min:.2f}-{trig_max:.2f}] | Frames: {self.frame_count}"
+                    f"Trigger: [{trig_min:.2f}-{trig_max:.2f}] | "
+                    f"Frames: {self.frame_count} | FPS: {fps:.1f}"
                 )
+
         except Exception as e:
             print(f"Plot update error: {e}")
 
-    # Keep the same toggle_pause, reset_all_zooms, auto_range_single, auto_range_all functions as in previous version
-    # (I omitted them here for brevity - copy them from the previous code I gave you)
-
     def toggle_pause(self):
         self.paused = not self.paused
-        sender = self.sender()
         if self.paused:
-            sender.setText("Resume")
-            sender.setStyleSheet("background-color: #66cc66;")
+            self.pause_btn.setText("Resume")
+            self.pause_btn.setStyleSheet("background-color: #66cc66;")
         else:
-            sender.setText("Pause")
-            sender.setStyleSheet("background-color: #ffaa66;")
+            self.pause_btn.setText("Pause")
+            self.pause_btn.setStyleSheet("background-color: #ffaa66;")
 
     def reset_all_zooms(self):
         for i, plot in enumerate(self.plots):
@@ -219,7 +235,9 @@ class ZMQJsonScope:
         self.mutex.lock()
         data = self.latest
         self.mutex.unlock()
-        if data is None: return
+        if data is None:
+            return
+
         analog, tacho_freq, tacho_trig = data
         try:
             if channel < 10:
@@ -236,15 +254,13 @@ class ZMQJsonScope:
             print(f"Auto-range error: {e}")
 
     def auto_range_all(self):
-        self.mutex.lock()
-        data = self.latest
-        self.mutex.unlock()
-        if data is None: return
-        analog, tacho_freq, tacho_trig = data
-        self.auto_range_single(10)   # reuse logic or copy similar code
+        if self.latest is None:
+            return
+        self.auto_range_single(10)
         self.auto_range_single(11)
         for i in range(10):
-            self.auto_range_single(i)   # simple way
+            self.auto_range_single(i)
+
 
 if __name__ == "__main__":
     ZMQJsonScope()
